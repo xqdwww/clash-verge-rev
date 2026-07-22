@@ -241,14 +241,14 @@ pub fn run() {
             resolve::init_work_dir_and_logger()?;
 
             logging!(info, Type::Setup, "开始应用初始化...");
-            if let Err(e) = app_init::setup_autostart(app) {
-                logging!(error, Type::Setup, "Failed to setup autostart: {}", e);
-            }
-
-            app_init::setup_deep_links(app);
-
-            if let Err(e) = app_init::setup_window_state(app) {
-                logging!(error, Type::Setup, "Failed to setup window state: {}", e);
+            if !resolve::is_source_refresh_mode() {
+                if let Err(e) = app_init::setup_autostart(app) {
+                    logging!(error, Type::Setup, "Failed to setup autostart: {}", e);
+                }
+                app_init::setup_deep_links(app);
+                if let Err(e) = app_init::setup_window_state(app) {
+                    logging!(error, Type::Setup, "Failed to setup window state: {}", e);
+                }
             }
 
             resolve::resolve_setup_async();

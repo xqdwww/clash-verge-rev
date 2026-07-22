@@ -11,8 +11,15 @@ use clash_verge_logging::{Type, logging, logging_error};
 use once_cell::sync::OnceCell;
 use parking_lot::Mutex;
 use reqwest::ClientBuilder;
+use serde::{Deserialize, Serialize};
 use smartstring::alias::String;
+use std::collections::HashSet;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::time::Duration;
+use subtle::ConstantTimeEq as _;
 use tokio::sync::oneshot;
 use warp::Filter as _;
 
@@ -23,6 +30,127 @@ struct QueryParam {
 
 // 关闭 embedded server 的信号发送端
 static SHUTDOWN_SENDER: OnceCell<Mutex<Option<oneshot::Sender<()>>>> = OnceCell::new();
+
+struct SourceRefreshAdapterState {
+    token: std::string::String,
+    seen_nonces: Mutex<HashSet<std::string::String>>,
+}
+
+static SOURCE_REFRESH_ADAPTER: OnceCell<SourceRefreshAdapterState> = OnceCell::new();
+
+#[derive(Deserialize)]
+struct SourceRefreshRequest {
+    profile_uid: std::string::String,
+    expected_profile_identity: std::string::String,
+    request_nonce: std::string::String,
+}
+
+#[derive(Deserialize)]
+struct SourceRefreshControlRequest {
+    request_nonce: std::string::String,
+}
+
+#[derive(Serialize)]
+struct AdapterStatusResponse {
+    outcome: &'static str,
+    request_nonce: Option<std::string::String>,
+}
+
+fn source_refresh_token_path() -> Result<std::path::PathBuf> {
+    Ok(crate::utils::dirs::app_home_dir()?.join(".source-refresh-adapter-token"))
+}
+
+fn encode_hex(bytes: &[u8]) -> std::string::String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn initialize_source_refresh_adapter() -> Result<()> {
+    let mut bytes = [0_u8; 32];
+    getrandom::fill(&mut bytes)?;
+    let token = encode_hex(&bytes);
+    let path = source_refresh_token_path()?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&path)?;
+    file.write_all(token.as_bytes())?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    SOURCE_REFRESH_ADAPTER
+        .set(SourceRefreshAdapterState {
+            token,
+            seen_nonces: Mutex::new(HashSet::new()),
+        })
+        .map_err(|_| anyhow::anyhow!("source refresh adapter already initialized"))
+}
+
+fn authorize_source_refresh(header: Option<std::string::String>) -> bool {
+    let Some(state) = SOURCE_REFRESH_ADAPTER.get() else {
+        return false;
+    };
+    token_matches(&state.token, header.as_deref())
+}
+
+fn token_matches(expected: &str, header: Option<&str>) -> bool {
+    let Some(value) = header.and_then(|value| value.strip_prefix("Bearer ")) else {
+        return false;
+    };
+    bool::from(value.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+fn valid_nonce(nonce: &str) -> bool {
+    (16..=128).contains(&nonce.len())
+        && nonce
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+}
+
+fn accept_nonce(nonce: &str) -> bool {
+    if !valid_nonce(nonce) {
+        return false;
+    }
+    let Some(state) = SOURCE_REFRESH_ADAPTER.get() else {
+        return false;
+    };
+    let mut seen = state.seen_nonces.lock();
+    if seen.len() >= 1024 {
+        return false;
+    }
+    seen.insert(nonce.to_owned())
+}
+
+#[cfg(test)]
+mod source_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn bearer_auth_is_exact() {
+        assert!(token_matches("secret", Some("Bearer secret")));
+        assert!(!token_matches("secret", Some("Bearer secret2")));
+        assert!(!token_matches("secret", Some("secret")));
+        assert!(!token_matches("secret", None));
+    }
+
+    #[test]
+    fn nonce_syntax_is_bounded() {
+        assert!(valid_nonce("0123456789abcdef"));
+        assert!(valid_nonce("abcDEF0123456789-_"));
+        assert!(!valid_nonce("short"));
+        assert!(!valid_nonce("0123456789abcde!"));
+        assert!(!valid_nonce(&"a".repeat(129)));
+    }
+}
+
+fn remove_source_refresh_token() {
+    if let Ok(path) = source_refresh_token_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 /// check whether there is already exists
 pub async fn check_singleton() -> Result<()> {
@@ -115,6 +243,134 @@ pub fn embed_server() {
         });
 
     let commands = visible.or(scheme).or(pac);
+
+    if resolve::is_source_refresh_mode() {
+        if let Err(error) = initialize_source_refresh_adapter() {
+            logging!(
+                error,
+                Type::Window,
+                "source refresh adapter initialization failed: {error}"
+            );
+            return;
+        }
+        let auth = warp::header::optional::<std::string::String>("authorization");
+        let ready = warp::path!("commands" / "source-refresh-ready")
+            .and(warp::get())
+            .and(auth.clone())
+            .map(|header| {
+                let authorized = authorize_source_refresh(header);
+                let ready = resolve::is_resolve_done();
+                let outcome = if !authorized {
+                    "FAIL_AUTH"
+                } else if ready {
+                    "READY"
+                } else {
+                    "STARTING"
+                };
+                let status = if authorized && ready {
+                    warp::http::StatusCode::OK
+                } else if authorized {
+                    warp::http::StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    warp::http::StatusCode::UNAUTHORIZED
+                };
+                warp::reply::with_status(
+                    warp::reply::json(&AdapterStatusResponse {
+                        outcome,
+                        request_nonce: None,
+                    }),
+                    status,
+                )
+            });
+        let update = warp::path!("commands" / "update-profile-source")
+            .and(warp::post())
+            .and(auth.clone())
+            .and(warp::body::json::<SourceRefreshRequest>())
+            .and_then(|header, request: SourceRefreshRequest| async move {
+                if !authorize_source_refresh(header) {
+                    return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                        warp::reply::json(&AdapterStatusResponse {
+                            outcome: "FAIL_AUTH",
+                            request_nonce: Some(request.request_nonce),
+                        }),
+                        warp::http::StatusCode::UNAUTHORIZED,
+                    ));
+                }
+                if !accept_nonce(&request.request_nonce) {
+                    return Ok(warp::reply::with_status(
+                        warp::reply::json(&AdapterStatusResponse {
+                            outcome: "FAIL_NONCE_REPLAY",
+                            request_nonce: Some(request.request_nonce),
+                        }),
+                        warp::http::StatusCode::CONFLICT,
+                    ));
+                }
+                let response = crate::feat::refresh_profile_source_only(
+                    &request.profile_uid,
+                    &request.expected_profile_identity,
+                    request.request_nonce,
+                )
+                .await;
+                let success = response.outcome.starts_with("SUCCESS_");
+                Ok(warp::reply::with_status(
+                    warp::reply::json(&response),
+                    if success {
+                        warp::http::StatusCode::OK
+                    } else {
+                        warp::http::StatusCode::BAD_REQUEST
+                    },
+                ))
+            });
+        let shutdown = warp::path!("commands" / "source-refresh-shutdown")
+            .and(warp::post())
+            .and(auth)
+            .and(warp::body::json::<SourceRefreshControlRequest>())
+            .and_then(|header, request: SourceRefreshControlRequest| async move {
+                if !authorize_source_refresh(header) {
+                    return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                        warp::reply::json(&AdapterStatusResponse {
+                            outcome: "FAIL_AUTH",
+                            request_nonce: Some(request.request_nonce),
+                        }),
+                        warp::http::StatusCode::UNAUTHORIZED,
+                    ));
+                }
+                if !accept_nonce(&request.request_nonce) {
+                    return Ok(warp::reply::with_status(
+                        warp::reply::json(&AdapterStatusResponse {
+                            outcome: "FAIL_NONCE_REPLAY",
+                            request_nonce: Some(request.request_nonce),
+                        }),
+                        warp::http::StatusCode::CONFLICT,
+                    ));
+                }
+                remove_source_refresh_token();
+                let nonce = request.request_nonce;
+                crate::process::AsyncHandler::spawn(|| async move {
+                    tokio::task::yield_now().await;
+                    crate::core::handle::Handle::app_handle().exit(0);
+                });
+                Ok(warp::reply::with_status(
+                    warp::reply::json(&AdapterStatusResponse {
+                        outcome: "SHUTTING_DOWN",
+                        request_nonce: Some(nonce),
+                    }),
+                    warp::http::StatusCode::OK,
+                ))
+            });
+        let commands = ready.or(update).or(shutdown);
+        AsyncHandler::spawn(move || async move {
+            warp::serve(commands)
+                .bind(([127, 0, 0, 1], port))
+                .await
+                .graceful(async {
+                    shutdown_rx.await.ok();
+                })
+                .run()
+                .await;
+        });
+        return;
+    }
 
     AsyncHandler::spawn(move || async move {
         warp::serve(commands)

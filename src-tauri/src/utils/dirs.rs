@@ -44,6 +44,14 @@ pub fn init_portable_flag() -> Result<()> {
 pub fn app_home_dir() -> Result<PathBuf> {
     use tauri::utils::platform::current_exe;
 
+    if std::env::var("CLASH_VERGE_SOURCE_REFRESH_MODE").as_deref() == Ok("1") {
+        let path = PathBuf::from(std::env::var("CLASH_VERGE_SOURCE_REFRESH_HOME")?);
+        if !path.is_absolute() {
+            anyhow::bail!("source refresh home must be absolute");
+        }
+        return Ok(path);
+    }
+
     let flag = PORTABLE_FLAG.get().unwrap_or(&false);
     if *flag {
         let app_exe = current_exe()?;
