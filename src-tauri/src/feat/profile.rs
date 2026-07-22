@@ -6,8 +6,317 @@ use crate::{
 };
 use anyhow::{Result, bail};
 use clash_verge_logging::{Type, logging, logging_error};
+use serde::Serialize;
+use serde_yaml_ng::{Mapping, Value};
+use sha2::{Digest as _, Sha256};
 use smartstring::alias::String;
 use tauri::Emitter as _;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SourceDownloadPath {
+    Direct,
+    ClashProxy,
+    SystemProxy,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceRefreshResponse {
+    pub outcome: &'static str,
+    pub profile_identity: Option<std::string::String>,
+    pub source_identity_verified: bool,
+    pub content_hash_before: Option<std::string::String>,
+    pub content_hash_after: Option<std::string::String>,
+    pub parsed_node_count_before: Option<usize>,
+    pub parsed_node_count_after: Option<usize>,
+    pub download_path_used: Option<SourceDownloadPath>,
+    pub enhanced_snapshot_path: Option<std::path::PathBuf>,
+    pub enhanced_snapshot_hash: Option<std::string::String>,
+    pub enhanced_snapshot_node_count: Option<usize>,
+    pub started_at: std::string::String,
+    pub completed_at: std::string::String,
+    pub request_nonce: std::string::String,
+}
+
+fn hex_digest(parts: &[&[u8]]) -> std::string::String {
+    let mut digest = Sha256::new();
+    for part in parts {
+        digest.update(part);
+    }
+    digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn source_identity(uid: &str, url: &str) -> std::string::String {
+    hex_digest(&[uid.as_bytes(), b"\0", url.as_bytes()])
+}
+
+fn profile_node_count(data: &str) -> Result<usize> {
+    let mapping = serde_yaml_ng::from_str::<Mapping>(data)?;
+    let proxies = mapping
+        .get(Value::String("proxies".into()))
+        .and_then(Value::as_sequence)
+        .map_or(0, Vec::len);
+    if proxies == 0 {
+        bail!("empty profile node set");
+    }
+    Ok(proxies)
+}
+
+fn is_parse_error(message: &str) -> bool {
+    message.contains("invalid yaml") || message.contains("does not contain `proxies`")
+}
+
+fn is_timeout_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("timeout") || message.contains("timed out") || message.contains("longer than")
+}
+
+fn source_refresh_failure(
+    outcome: &'static str,
+    identity: Option<std::string::String>,
+    verified: bool,
+    started_at: &str,
+    request_nonce: std::string::String,
+) -> SourceRefreshResponse {
+    SourceRefreshResponse {
+        outcome,
+        profile_identity: identity,
+        source_identity_verified: verified,
+        content_hash_before: None,
+        content_hash_after: None,
+        parsed_node_count_before: None,
+        parsed_node_count_after: None,
+        download_path_used: None,
+        enhanced_snapshot_path: None,
+        enhanced_snapshot_hash: None,
+        enhanced_snapshot_node_count: None,
+        started_at: started_at.to_owned(),
+        completed_at: chrono::Local::now().to_rfc3339(),
+        request_nonce,
+    }
+}
+
+async fn restore_source_files(
+    profile_path: &std::path::Path,
+    profile_data: &[u8],
+    profiles_path: &std::path::Path,
+    profiles_data: &[u8],
+) {
+    let _ = tokio::fs::write(profile_path, profile_data).await;
+    let _ = tokio::fs::write(profiles_path, profiles_data).await;
+    Config::profiles().await.discard();
+    Config::runtime().await.discard();
+}
+
+async fn create_enhanced_source_snapshot(
+    request_nonce: &str,
+) -> Result<(std::path::PathBuf, std::string::String, usize)> {
+    Config::generate().await?;
+    let runtime = Config::runtime().await;
+    let config = runtime
+        .latest_arc()
+        .config
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("enhanced source snapshot is unavailable"))?;
+    let node_count = config.get("proxies").and_then(Value::as_sequence).map_or(0, Vec::len);
+    if node_count == 0 {
+        bail!("enhanced source snapshot contains no proxies");
+    }
+    let data = serde_yaml_ng::to_string(&config)?;
+    let hash = hex_digest(&[data.as_bytes()]);
+    let path = crate::utils::dirs::app_home_dir()?.join(format!(".source-refresh-snapshot-{request_nonce}.yaml"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    use std::io::Write as _;
+    file.write_all(data.as_bytes())?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok((path, hash, node_count))
+}
+
+async fn download_profile_source(
+    url: &String,
+    option: Option<&PrfOption>,
+) -> std::result::Result<(PrfItem, SourceDownloadPath), &'static str> {
+    let attempts = source_download_attempts();
+    let mut all_timeouts = true;
+    for (path, self_proxy, with_proxy) in attempts {
+        let override_option = PrfOption {
+            self_proxy: Some(self_proxy),
+            with_proxy: Some(with_proxy),
+            ..PrfOption::default()
+        };
+        let merged = PrfOption::merge(option, Some(&override_option));
+        match PrfItem::from_url(url, None, None, merged.as_ref()).await {
+            Ok(item) => return Ok((item, path)),
+            Err(error) => {
+                let message = error.to_string();
+                if is_parse_error(&message) {
+                    return Err("FAIL_PARSE");
+                }
+                all_timeouts &= is_timeout_error(&message);
+            }
+        }
+    }
+    Err(if all_timeouts {
+        "FAIL_TIMEOUT"
+    } else {
+        "FAIL_DOWNLOAD_ALL_PATHS"
+    })
+}
+
+fn source_download_attempts() -> [(SourceDownloadPath, bool, bool); 3] {
+    [
+        (SourceDownloadPath::Direct, false, false),
+        (SourceDownloadPath::ClashProxy, true, false),
+        (SourceDownloadPath::SystemProxy, false, true),
+    ]
+}
+
+/// Refresh one existing remote profile without changing the active profile or core runtime.
+pub async fn refresh_profile_source_only(
+    uid: &str,
+    expected_profile_identity: &str,
+    request_nonce: std::string::String,
+) -> SourceRefreshResponse {
+    let started_at = chrono::Local::now().to_rfc3339();
+    let uid = String::from(uid);
+    let (url, option, file) = {
+        let profiles = Config::profiles().await;
+        let profiles = profiles.latest_arc();
+        let item = match profiles.get_item(&uid) {
+            Ok(item) => item,
+            Err(_) => {
+                return source_refresh_failure("FAIL_PROFILE_NOT_FOUND", None, false, &started_at, request_nonce);
+            }
+        };
+        if item.itype.as_deref() != Some("remote") || item.url.is_none() || item.file.is_none() {
+            return source_refresh_failure("FAIL_SOURCE_IDENTITY", None, false, &started_at, request_nonce);
+        }
+        (
+            item.url.clone().unwrap_or_default(),
+            item.option.clone(),
+            item.file.clone().unwrap_or_default(),
+        )
+    };
+    let identity = source_identity(uid.as_str(), url.as_str());
+    let masked_identity = Some(identity[..16].to_owned());
+    if expected_profile_identity != identity {
+        return source_refresh_failure(
+            "FAIL_SOURCE_IDENTITY",
+            masked_identity,
+            false,
+            &started_at,
+            request_nonce,
+        );
+    }
+
+    let profile_path = match crate::utils::dirs::app_profiles_dir() {
+        Ok(path) => path.join(file.as_str()),
+        Err(_) => {
+            return source_refresh_failure("FAIL_SAVE", masked_identity, true, &started_at, request_nonce);
+        }
+    };
+    let before_data = match tokio::fs::read_to_string(&profile_path).await {
+        Ok(data) => data,
+        Err(_) => {
+            return source_refresh_failure("FAIL_SAVE", masked_identity, true, &started_at, request_nonce);
+        }
+    };
+    let profiles_path = match crate::utils::dirs::profiles_path() {
+        Ok(path) => path,
+        Err(_) => {
+            return source_refresh_failure("FAIL_SAVE", masked_identity, true, &started_at, request_nonce);
+        }
+    };
+    let profiles_before = match tokio::fs::read(&profiles_path).await {
+        Ok(data) => data,
+        Err(_) => {
+            return source_refresh_failure("FAIL_SAVE", masked_identity, true, &started_at, request_nonce);
+        }
+    };
+    let before_count = match profile_node_count(&before_data) {
+        Ok(count) => count,
+        Err(_) => {
+            return source_refresh_failure("FAIL_PARSE", masked_identity, true, &started_at, request_nonce);
+        }
+    };
+    let before_hash = hex_digest(&[before_data.as_bytes()]);
+
+    let (mut downloaded, download_path) = match download_profile_source(&url, option.as_ref()).await {
+        Ok(result) => result,
+        Err(outcome) => {
+            return source_refresh_failure(outcome, masked_identity, true, &started_at, request_nonce);
+        }
+    };
+    let downloaded_data = match downloaded.file_data.as_deref() {
+        Some(data) => data,
+        None => {
+            return source_refresh_failure("FAIL_PARSE", masked_identity, true, &started_at, request_nonce);
+        }
+    };
+    let after_count = match profile_node_count(downloaded_data) {
+        Ok(count) => count,
+        Err(_) => {
+            return source_refresh_failure("FAIL_EMPTY_RESULT", masked_identity, true, &started_at, request_nonce);
+        }
+    };
+    let expected_after_hash = hex_digest(&[downloaded_data.as_bytes()]);
+    if profiles_draft_update_item_safe(&uid, &mut downloaded).await.is_err() {
+        restore_source_files(&profile_path, before_data.as_bytes(), &profiles_path, &profiles_before).await;
+        return source_refresh_failure("FAIL_SAVE", masked_identity, true, &started_at, request_nonce);
+    }
+    let saved_data = match tokio::fs::read_to_string(&profile_path).await {
+        Ok(data) => data,
+        Err(_) => {
+            restore_source_files(&profile_path, before_data.as_bytes(), &profiles_path, &profiles_before).await;
+            return source_refresh_failure("FAIL_SAVE", masked_identity, true, &started_at, request_nonce);
+        }
+    };
+    let after_hash = hex_digest(&[saved_data.as_bytes()]);
+    if after_hash != expected_after_hash {
+        restore_source_files(&profile_path, before_data.as_bytes(), &profiles_path, &profiles_before).await;
+        return source_refresh_failure("FAIL_SAVE", masked_identity, true, &started_at, request_nonce);
+    }
+    let (snapshot_path, snapshot_hash, snapshot_node_count) =
+        match create_enhanced_source_snapshot(&request_nonce).await {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                restore_source_files(&profile_path, before_data.as_bytes(), &profiles_path, &profiles_before).await;
+                return source_refresh_failure("FAIL_PARSE", masked_identity, true, &started_at, request_nonce);
+            }
+        };
+    SourceRefreshResponse {
+        outcome: if before_hash == after_hash {
+            "SUCCESS_NOT_MODIFIED"
+        } else {
+            "SUCCESS_CHANGED"
+        },
+        profile_identity: masked_identity,
+        source_identity_verified: true,
+        content_hash_before: Some(before_hash),
+        content_hash_after: Some(after_hash),
+        parsed_node_count_before: Some(before_count),
+        parsed_node_count_after: Some(after_count),
+        download_path_used: Some(download_path),
+        enhanced_snapshot_path: Some(snapshot_path),
+        enhanced_snapshot_hash: Some(snapshot_hash),
+        enhanced_snapshot_node_count: Some(snapshot_node_count),
+        started_at,
+        completed_at: chrono::Local::now().to_rfc3339(),
+        request_nonce,
+    }
+}
 
 /// Toggle proxy profile
 pub async fn toggle_proxy_profile(profile_index: String) {
@@ -183,7 +492,7 @@ async fn perform_profile_update(
     if is_mannual_trigger {
         handle::Handle::notice_message("update_failed_even_with_clash", format!("{profile_name} - {last_err}"));
     }
-    Ok(is_current)
+    Err(last_err)
 }
 
 pub async fn update_profile(
@@ -232,4 +541,70 @@ pub async fn update_profile(
 /// 增强配置
 pub async fn enhance_profiles() -> Result<ValidationOutcome> {
     CoreManager::global().update_config_forced().await
+}
+
+#[cfg(test)]
+mod source_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn source_identity_binds_uid_and_url() {
+        assert_eq!(
+            source_identity("uid", "https://one"),
+            source_identity("uid", "https://one")
+        );
+        assert_ne!(
+            source_identity("uid", "https://one"),
+            source_identity("uid2", "https://one")
+        );
+        assert_ne!(
+            source_identity("uid", "https://one"),
+            source_identity("uid", "https://two")
+        );
+    }
+
+    #[test]
+    fn node_count_requires_non_empty_proxies() {
+        assert_eq!(
+            profile_node_count("proxies:\n  - name: one\n    type: ss\n").unwrap(),
+            1
+        );
+        assert!(profile_node_count("proxies: []\n").is_err());
+        assert!(profile_node_count("rules: []\n").is_err());
+    }
+
+    #[test]
+    fn download_error_classification_is_explicit() {
+        assert!(is_parse_error("invalid yaml response"));
+        assert!(is_parse_error("does not contain `proxies`"));
+        assert!(is_timeout_error("operation timed out"));
+        assert!(!is_timeout_error("connection refused"));
+    }
+
+    #[test]
+    fn download_attempt_order_matches_upstream_fallback_semantics() {
+        assert_eq!(
+            source_download_attempts(),
+            [
+                (SourceDownloadPath::Direct, false, false),
+                (SourceDownloadPath::ClashProxy, true, false),
+                (SourceDownloadPath::SystemProxy, false, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn failure_response_contains_no_source_or_credentials() {
+        let response = source_refresh_failure(
+            "FAIL_TIMEOUT",
+            Some("0123456789abcdef".into()),
+            true,
+            "2026-07-22T00:00:00+08:00",
+            "0123456789abcdef".into(),
+        );
+        let serialized = serde_json::to_string(&response).unwrap();
+        assert!(!serialized.contains("https://"));
+        assert!(!serialized.contains("password"));
+        assert!(!serialized.contains("token"));
+    }
 }

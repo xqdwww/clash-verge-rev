@@ -40,7 +40,9 @@ pub fn init_work_dir_and_logger() -> anyhow::Result<()> {
 
 pub fn resolve_setup_sync() {
     AsyncHandler::spawn(|| async {
-        AsyncHandler::spawn_blocking(init_scheme);
+        if !is_source_refresh_mode() {
+            AsyncHandler::spawn_blocking(init_scheme);
+        }
         AsyncHandler::spawn_blocking(init_embed_server);
     });
 }
@@ -48,6 +50,14 @@ pub fn resolve_setup_sync() {
 pub fn resolve_setup_async() {
     AsyncHandler::spawn(|| async {
         logging!(info, Type::ClashVergeRev, "Version: {}", env!("CARGO_PKG_VERSION"));
+
+        if is_source_refresh_mode() {
+            let _ = Config::global().await;
+            Config::verify_config_initialization().await;
+            logging!(info, Type::Setup, "source-only refresh mode ready");
+            resolve_done();
+            return;
+        }
 
         #[cfg(target_os = "macos")]
         resolve_dock_show().await;
@@ -230,4 +240,8 @@ pub fn resolve_done() {
 
 pub fn is_resolve_done() -> bool {
     RESOLVE_DONE.load(Ordering::Acquire)
+}
+
+pub fn is_source_refresh_mode() -> bool {
+    std::env::var("CLASH_VERGE_SOURCE_REFRESH_MODE").as_deref() == Ok("1")
 }

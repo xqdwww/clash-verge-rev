@@ -263,14 +263,16 @@ pub fn run() {
                 }
 
                 logging!(info, Type::Setup, "开始应用初始化...");
-                if let Err(e) = app_init::setup_autostart(app) {
-                    logging!(error, Type::Setup, "Failed to setup autostart: {}", e);
-                }
+                if !resolve::is_source_refresh_mode() {
+                    if let Err(e) = app_init::setup_autostart(app) {
+                        logging!(error, Type::Setup, "Failed to setup autostart: {}", e);
+                    }
 
-                app_init::setup_deep_links(app);
+                    app_init::setup_deep_links(app);
 
-                if let Err(e) = app_init::setup_window_state(app) {
-                    logging!(error, Type::Setup, "Failed to setup window state: {}", e);
+                    if let Err(e) = app_init::setup_window_state(app) {
+                        logging!(error, Type::Setup, "Failed to setup window state: {}", e);
+                    }
                 }
             })) {
                 log_setup_panic("pre-init", panic);
