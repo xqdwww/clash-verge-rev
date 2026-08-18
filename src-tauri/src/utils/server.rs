@@ -23,6 +23,9 @@ use subtle::ConstantTimeEq as _;
 use tokio::sync::oneshot;
 use warp::Filter as _;
 
+const SOURCE_REFRESH_PORT_ENV: &str = "CLASH_VERGE_SOURCE_REFRESH_PORT";
+const DEFAULT_SOURCE_REFRESH_PORT: u16 = 33332;
+
 #[derive(serde::Deserialize, Debug)]
 struct QueryParam {
     param: String,
@@ -37,6 +40,24 @@ struct SourceRefreshAdapterState {
 }
 
 static SOURCE_REFRESH_ADAPTER: OnceCell<SourceRefreshAdapterState> = OnceCell::new();
+
+fn source_refresh_port_from(value: Option<&str>) -> Result<u16> {
+    let port = match value {
+        Some(value) => value.parse::<u16>()?,
+        None => DEFAULT_SOURCE_REFRESH_PORT,
+    };
+    if port < 1024 || port == IVerge::get_singleton_port() {
+        bail!("invalid source refresh port");
+    }
+    Ok(port)
+}
+
+fn embedded_server_port() -> Result<u16> {
+    if resolve::is_source_refresh_mode() {
+        return source_refresh_port_from(std::env::var(SOURCE_REFRESH_PORT_ENV).ok().as_deref());
+    }
+    Ok(IVerge::get_singleton_port())
+}
 
 #[derive(Deserialize)]
 struct SourceRefreshRequest {
@@ -144,6 +165,15 @@ mod source_refresh_tests {
         assert!(!valid_nonce("0123456789abcde!"));
         assert!(!valid_nonce(&"a".repeat(129)));
     }
+
+    #[test]
+    fn source_refresh_port_is_dedicated_and_validated() {
+        assert_eq!(source_refresh_port_from(None).unwrap(), 33332);
+        assert_eq!(source_refresh_port_from(Some("34001")).unwrap(), 34001);
+        assert!(source_refresh_port_from(Some("33331")).is_err());
+        assert!(source_refresh_port_from(Some("80")).is_err());
+        assert!(source_refresh_port_from(Some("invalid")).is_err());
+    }
 }
 
 fn remove_source_refresh_token() {
@@ -154,7 +184,7 @@ fn remove_source_refresh_token() {
 
 /// check whether there is already exists
 pub async fn check_singleton() -> Result<()> {
-    let port = IVerge::get_singleton_port();
+    let port = embedded_server_port()?;
     if is_port_in_use(port) {
         let client = ClientBuilder::new().timeout(Duration::from_millis(500)).build()?;
         // 需要确保 Send
@@ -191,7 +221,13 @@ pub fn embed_server() {
     SHUTDOWN_SENDER
         .set(Mutex::new(Some(shutdown_tx)))
         .expect("failed to set shutdown signal for embedded server");
-    let port = IVerge::get_singleton_port();
+    let port = match embedded_server_port() {
+        Ok(port) => port,
+        Err(error) => {
+            logging!(error, Type::Window, "invalid embedded server port: {error}");
+            return;
+        }
+    };
 
     let visible = warp::path!("commands" / "visible").and_then(|| async {
         logging!(info, Type::Window, "检测到从单例模式恢复应用窗口");

@@ -96,6 +96,18 @@ fn source_refresh_failure(
     }
 }
 
+async fn source_files_unchanged(
+    profile_path: &std::path::Path,
+    profile_data: &[u8],
+    profiles_path: &std::path::Path,
+    profiles_data: &[u8],
+) -> bool {
+    let current_profile = tokio::fs::read(profile_path).await;
+    let current_profiles = tokio::fs::read(profiles_path).await;
+    matches!(current_profile, Ok(data) if data == profile_data)
+        && matches!(current_profiles, Ok(data) if data == profiles_data)
+}
+
 async fn restore_source_files(
     profile_path: &std::path::Path,
     profile_data: &[u8],
@@ -272,6 +284,15 @@ pub async fn refresh_profile_source_only(
         }
     };
     let expected_after_hash = hex_digest(&[downloaded_data.as_bytes()]);
+    if !source_files_unchanged(&profile_path, before_data.as_bytes(), &profiles_path, &profiles_before).await {
+        return source_refresh_failure(
+            "FAIL_CONCURRENT_SOURCE_CHANGE",
+            masked_identity,
+            true,
+            &started_at,
+            request_nonce,
+        );
+    }
     if profiles_draft_update_item_safe(&uid, &mut downloaded).await.is_err() {
         restore_source_files(&profile_path, before_data.as_bytes(), &profiles_path, &profiles_before).await;
         return source_refresh_failure("FAIL_SAVE", masked_identity, true, &started_at, request_nonce);
@@ -591,6 +612,29 @@ mod source_refresh_tests {
                 (SourceDownloadPath::SystemProxy, false, true),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_source_change_is_detected_before_commit() {
+        let root = std::env::temp_dir().join(format!(
+            "clash-verge-source-refresh-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let profile = root.join("profile.yaml");
+        let profiles = root.join("profiles.yaml");
+        tokio::fs::write(&profile, b"old-profile").await.unwrap();
+        tokio::fs::write(&profiles, b"old-index").await.unwrap();
+
+        assert!(source_files_unchanged(&profile, b"old-profile", &profiles, b"old-index").await);
+        tokio::fs::write(&profiles, b"concurrent-change").await.unwrap();
+        assert!(!source_files_unchanged(&profile, b"old-profile", &profiles, b"old-index").await);
+
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[test]
